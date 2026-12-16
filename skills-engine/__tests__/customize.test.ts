@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -20,6 +21,8 @@ import {
   recordSkillApplication,
   computeFileHash,
 } from '../state.js';
+
+vi.mock('child_process', { spy: true });
 
 describe('customize', () => {
   let tmpDir: string;
@@ -119,17 +122,13 @@ describe('customize', () => {
     // Modify the tracked file
     fs.writeFileSync(trackedFile, 'export const x = 2;');
 
-    // Make the base file a directory to cause diff to exit with code 2
-    const baseFilePath = path.join(
-      tmpDir,
-      '.nanoclaw',
-      'base',
-      'src',
-      'app.ts',
+    // GNU and BSD diff disagree on directory/file comparisons with -N.
+    vi.mocked(execFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('diff failed'), { status: 2 });
+    });
+    expect(() => commitCustomize()).toThrow(
+      'diff error for src/app.ts: diff exited with status 2',
     );
-    fs.mkdirSync(baseFilePath, { recursive: true });
-
-    expect(() => commitCustomize()).toThrow(/diff error/i);
   });
 
   it('startCustomize while active throws', () => {
