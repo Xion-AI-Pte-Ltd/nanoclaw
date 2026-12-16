@@ -72,6 +72,7 @@ def test_script_can_explicitly_extract_then_write_and_verify_using_shared_client
             pass
         def do_POST(self):
             events.append(self.path)
+            assert self.headers.get("X-Marathon-Approved-Script") == "true"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/extract":
                 assert body == {"text": "USD 100 fee 3"}
@@ -85,6 +86,7 @@ def test_script_can_explicitly_extract_then_write_and_verify_using_shared_client
             self.wfile.write(encoded)
         def do_GET(self):
             events.append(self.path)
+            assert self.headers.get("X-Marathon-Approved-Script") == "true"
             assert self.path == "/documents/123"
             self.send_response(200)
             self.end_headers()

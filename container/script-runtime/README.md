@@ -11,8 +11,11 @@ call supported AI extraction and business services through their existing client
 
 Scripts can use `from appdefs import sync_requests`. This instantiates the existing
 `CountoCookieSession`, version 0.1.1, with its normal deployment-provided environment.
-This module adds no authentication behavior. Verify the configured internal service
-access and owner permissions from the real container before enabling writes.
+Requests through this session include `X-Marathon-Approved-Script: true` by
+default, including calls to services other than Store. Any caller can set this
+header. Use it only for diagnostics and keep all authorization checks in place.
+Verify internal service access and owner permissions from the real container
+before enabling writes.
 The image defaults to the shared client's backend `DEV_MODE=REMOTE` configuration;
 this depends on the existing secure-route server-to-server integration and does
 not grant permissions or bypass a rejected service call.
