@@ -15,6 +15,7 @@
  */
 
 import fs from 'fs';
+import { generationConfig, emptyResponseReason, decodeGenerationText } from './gemini-generation.js';
 import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import {
@@ -1304,16 +1305,16 @@ async function requestGeminiPythonCorrection(
         ],
       },
     ],
-    config: {
-      systemInstruction,
-    },
+    config: generationConfig(systemInstruction, true),
   });
 
   const retrySdkText =
     retryResponse && typeof retryResponse === 'object' && 'text' in retryResponse
       ? String((retryResponse as { text?: unknown }).text || '').trim()
       : '';
-  return normalizePythonScriptText(retrySdkText || normalizeGeminiText(retryResponse as GeminiGenerateResponse));
+  return normalizePythonScriptText(decodeGenerationText(
+    retrySdkText || normalizeGeminiText(retryResponse as GeminiGenerateResponse), true,
+  ));
 }
 
 async function installPythonPackage(packageName: string): Promise<void> {
@@ -1559,58 +1560,56 @@ async function maybeExecuteGeminiCodeResult(
       }
     }
 
-    log(`Gemini Python failed at runtime; requesting corrected script once. Error: ${errorText}`);
-    const correctedScript = await requestGeminiPythonCorrection(
-      client,
-      model,
-      contents,
-      systemInstruction,
-      errorText,
-      diagnosisSummary,
-    );
-    const normalizedCorrectedScript = normalizePythonScriptText(correctedScript);
-    const correctedTemplateMarker = detectTemplateScriptMarker(normalizedCorrectedScript);
-    if (correctedTemplateMarker) {
-      throw new GeminiTemplateScriptError(correctedTemplateMarker);
+    let correctionError = errorText;
+    for (let correctionAttempt = 1; correctionAttempt <= 3; correctionAttempt += 1) {
+      log(`Gemini Python failed at runtime; requesting corrected script (${correctionAttempt}/3). Error: ${correctionError}`);
+      const correctedScript = await requestGeminiPythonCorrection(
+        client,
+        model,
+        contents,
+        systemInstruction,
+        correctionError,
+        diagnosisSummary,
+      );
+      const normalizedCorrectedScript = normalizePythonScriptText(correctedScript);
+      const correctedTemplateMarker = detectTemplateScriptMarker(normalizedCorrectedScript);
+      if (correctedTemplateMarker) {
+        throw new GeminiTemplateScriptError(correctedTemplateMarker);
+      }
+      const sanitizedCorrected = sanitizeGeminiPythonScript(normalizedCorrectedScript);
+      if (sanitizedCorrected.notes.length > 0) {
+        log(`Corrected Gemini script sanitized before execution: ${sanitizedCorrected.notes.join(' | ')}`);
+      }
+      await ensurePythonDependencies(sanitizedCorrected.script);
+      const correctedExecution = await executePythonScript(sanitizedCorrected.script, false);
+      const correctedStdout = correctedExecution.stdout.trim();
+      const correctedStderr = correctedExecution.stderr.trim();
+      if (correctedExecution.exitCode !== 0) {
+        correctionError = correctedStderr || correctedStdout
+          || `Python exited with code ${correctedExecution.exitCode}`;
+        continue;
+      }
+      const correctedParsedJson = extractLastJsonObject(correctedStdout);
+      if (correctedParsedJson) {
+        return { handled: true, resultText: JSON.stringify(correctedParsedJson) };
+      }
+      const correctedOutputFiles = Array.from(
+        correctedStdout.matchAll(/output\/final\/[^\s"'`]+/g),
+        (match) => match[0],
+      );
+      if (correctedOutputFiles.length > 0) {
+        return {
+          handled: true,
+          resultText: JSON.stringify({
+            confidence: 1.0,
+            output_files: correctedOutputFiles,
+            stdout: correctedStdout.slice(0, 2000),
+          }),
+        };
+      }
+      return { handled: true, resultText: correctedStdout || textResult };
     }
-    const sanitizedCorrected = sanitizeGeminiPythonScript(normalizedCorrectedScript);
-    if (sanitizedCorrected.notes.length > 0) {
-      log(`Corrected Gemini script sanitized before execution: ${sanitizedCorrected.notes.join(' | ')}`);
-    }
-    await ensurePythonDependencies(sanitizedCorrected.script);
-    const correctedExecution = await executePythonScript(sanitizedCorrected.script, false);
-    const correctedStdout = correctedExecution.stdout.trim();
-    const correctedStderr = correctedExecution.stderr.trim();
-    if (correctedExecution.exitCode !== 0) {
-      const correctedErrorText =
-        correctedStderr || correctedStdout || `Python exited with code ${correctedExecution.exitCode}`;
-      throw new Error(`Gemini-generated Python failed: ${correctedErrorText}`);
-    }
-    const correctedParsedJson = extractLastJsonObject(correctedStdout);
-    if (correctedParsedJson) {
-      return {
-        handled: true,
-        resultText: JSON.stringify(correctedParsedJson),
-      };
-    }
-    const correctedOutputFiles = Array.from(
-      correctedStdout.matchAll(/output\/final\/[^\s"'`]+/g),
-      (match) => match[0],
-    );
-    if (correctedOutputFiles.length > 0) {
-      return {
-        handled: true,
-        resultText: JSON.stringify({
-          confidence: 1.0,
-          output_files: correctedOutputFiles,
-          stdout: correctedStdout.slice(0, 2000),
-        }),
-      };
-    }
-      return {
-        handled: true,
-        resultText: correctedStdout || textResult,
-      };
+    throw new Error(`Gemini-generated Python failed after 3 corrections: ${correctionError}`);
   }
 
   const retainedArtifactError = findRetainedArtifactValidationError();
@@ -1898,6 +1897,7 @@ async function runGeminiQuery(
   const model = sdkEnv.GEMINI_MODEL || 'gemini-3-flash-preview';
   const { sessionId: effectiveSessionId, state } = loadGeminiSession(sessionId);
   const systemInstruction = buildGeminiSystemInstruction(containerInput);
+  const structuredAnswer = containerInput.groupFolder === 'marathon';
 
   const pending = drainIpcInput();
   const combinedPrompt =
@@ -1923,6 +1923,7 @@ async function runGeminiQuery(
         vertexai: true,
         project,
         location,
+        httpOptions: { apiVersion: 'v1' },
       });
       log(
         `Gemini mode: Google GenAI SDK model=${model} auth=vertex_adc project=${project} location=${location}`,
@@ -1938,9 +1939,7 @@ async function runGeminiQuery(
     response = await client.models.generateContent({
       model,
       contents,
-      config: {
-        systemInstruction,
-      },
+      config: generationConfig(systemInstruction, structuredAnswer),
     });
   } catch (error) {
     const msg =
@@ -1954,8 +1953,9 @@ async function runGeminiQuery(
       : '';
   let textResult = sdkText || normalizeGeminiText(response as GeminiGenerateResponse);
   if (!textResult) {
-    throw new Error('Gemini returned no text output');
+    throw new Error(`Gemini returned no text output: ${emptyResponseReason(response)}`);
   }
+  textResult = decodeGenerationText(textResult, structuredAnswer);
 
   let executed: ExecutedGeminiResult | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
